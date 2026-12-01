@@ -329,21 +329,50 @@ NativeKernelLayout reserve_native_kernel_window(
 	 * told. The loader and guest RAM map over the reservation in place.
 	 */
 	const std::size_t reservation = host_reservation_length(length);
+	/* A placed address is usable where the kernel is linked to run: at or
+	 * above its link address, on a guest page. */
+	const auto usable = [](std::uintptr_t base) noexcept {
+		return (base & (DARWIN_UML_GUEST_PAGE_SIZE - 1U)) == 0U &&
+			base >= DARWIN_UML_NATIVE_LINK_ADDRESS;
+	};
 	void *reserved = mmap(reinterpret_cast<void *>(geometry.window_start),
 		reservation, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1,
 		0);
 	if (reserved != MAP_FAILED &&
 	    reinterpret_cast<std::uintptr_t>(reserved) != geometry.window_start) {
+		/* The host placed the window elsewhere. A usable placement is
+		 * kept as placed: giving it back for an unhinted ask can land
+		 * the window below the link address, where the kernel cannot
+		 * run, and the start is then refused for a window the host had
+		 * room for. */
+		const auto base = reinterpret_cast<std::uintptr_t>(reserved);
+		if (usable(base))
+			return reserved_layout(base, length);
+		/* A placed address the kernel cannot run at: give it back. An
+		 * exact placement takes nothing else. */
 		munmap(reserved, reservation);
-		reserved = placement == WindowPlacement::exact ? MAP_FAILED :
-			mmap(nullptr, reservation, PROT_NONE,
-				MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+		if (placement == WindowPlacement::exact)
+			return {};
+		reserved = mmap(nullptr, reservation, PROT_NONE,
+			MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+	} else if (reserved == MAP_FAILED &&
+	    placement != WindowPlacement::exact) {
+		/* The hint was refused outright. Ask without one: a window the
+		 * host has room for is found either way, and the hint's address
+		 * is inside the signed envelope the system's shared region has
+		 * taken, so a refusal of the hint alone says nothing about
+		 * whether room exists. */
+		reserved = mmap(nullptr, reservation, PROT_NONE,
+			MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
 	}
 	if (reserved == MAP_FAILED)
 		return {};
 	const auto base = reinterpret_cast<std::uintptr_t>(reserved);
-	if ((base & (DARWIN_UML_GUEST_PAGE_SIZE - 1U)) != 0U ||
-	    base < DARWIN_UML_NATIVE_LINK_ADDRESS) {
+	if (!usable(base)) {
+		std::fprintf(stderr,
+			"UML: the host placed a %llu-byte native kernel window at %p, below the link address\n",
+			static_cast<unsigned long long>(reservation),
+			reserved);
 		munmap(reserved, reservation);
 		return {};
 	}
