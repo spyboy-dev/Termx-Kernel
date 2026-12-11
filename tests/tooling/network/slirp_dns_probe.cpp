@@ -21,7 +21,9 @@
  * in both states, an alias whose target has no record is one answer while the
  * path is usable and SERVFAIL without records while it is not (the aliases
  * alone are no address), and the state at the moment of the answer decides, not
- * the state when the query came in. An outage that was reported ends with the
+ * the state when the query came in. A path report also recycles the resolver's
+ * connection: a query whose answer was lost with the old connection is asked
+ * again on the fresh one and answered, counted once. An outage that was reported ends with the
  * provider's stop. A last part starts the system's monitor and checks that the
  * provider hears a report of that open, whichever path this host has, and that
  * one monitor serves the provider's life, across a stop and a reopen. The
@@ -649,6 +651,66 @@ void check_outage(uml::network::SlirpProvider &provider, Guest &guest)
 		std::puts("the guest is told to retry while the host has no path");
 }
 
+/* A path report recycles the resolver's connection: a query whose answer
+ * was lost with the old connection is asked again on the fresh one and
+ * answered, instead of waiting for its deadline on a connection the
+ * system left defunct. The held answers stand in for the lost one: the
+ * query is pending with its answer dropped when the report arrives. */
+void check_path_change_refresh(uml::network::SlirpProvider &provider,
+			       Guest &guest)
+{
+	const char *label = "a path change with a query waiting";
+	auto &path = provider.path_state_for_testing();
+	const auto before = provider.counters();
+	const int failures_before = failures;
+	const std::uint16_t port = 42300;
+	const std::uint16_t id = 0x7b01;
+
+	provider.hold_dns_answers_for_testing(true);
+	if (!guest.send(udp_frame(name_server, port, 53,
+				  query_message(id, "localhost", 1))))
+		fail(label, "the provider refused the query");
+	const auto dropped_before = provider.dns_answers_dropped_for_testing();
+	const auto deadline = Clock::now() + std::chrono::seconds{5};
+	while (provider.dns_answers_dropped_for_testing() == dropped_before &&
+	       Clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+	if (provider.dns_answers_dropped_for_testing() == dropped_before)
+		fail(label, "the query never reached the resolver");
+
+	/* The answer is in and lost; the report that follows must ask the
+	 * query again, now that answers flow. */
+	provider.hold_dns_answers_for_testing(false);
+	const auto reports_before = path.reports();
+	path.report(true);
+	const auto handled_deadline = Clock::now() + std::chrono::seconds{5};
+	while (provider.path_reports_handled_for_testing() <= reports_before &&
+	       Clock::now() < handled_deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+	if (provider.path_reports_handled_for_testing() <= reports_before)
+		fail(label, "the provider never read the report");
+	std::optional<Reply> reply;
+	(void)guest.receive([&](const std::vector<std::uint8_t> &frame) {
+		reply = udp_reply(frame, name_server, port);
+		return reply.has_value() && reply->id == id;
+	});
+	if (!has_loopback(reply))
+		fail(label, "the waiting query was not asked again");
+
+	label = "a query after the path change";
+	if (!has_loopback(ask(guest, "localhost", 0x7b02, port + 1)))
+		fail(label, "localhost has no 127.0.0.1 answer");
+
+	/* Each query is one outcome: the resubmitted query counts once. */
+	const auto counts = provider.counters();
+	if (counts.dns_answered - before.dns_answered != 2 ||
+	    counts.dns_failed != before.dns_failed ||
+	    counts.dns_timed_out != before.dns_timed_out)
+		fail("the counts", "the resubmitted query was not one answer");
+	if (failures == failures_before)
+		std::puts("a path change asks a waiting query again");
+}
+
 /* Without a socket path for DNS over TCP, a connection to port 53 is reset
  * like one to any other port: SLiRP, with its own proxy off, would connect to
  * the literal address on the host's network. */
@@ -1065,6 +1127,7 @@ int main()
 	check_udp(provider, guest);
 	check_tcp(provider, guest);
 	check_outage(provider, guest);
+	check_path_change_refresh(provider, guest);
 	check_reopen_after_outage(provider, guest);
 
 	/* A guest restart: the resolver comes back with the link. */

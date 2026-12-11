@@ -18,6 +18,11 @@
  * That includes a chain of aliases that ends in one. Answers that carry a
  * record of the asked type, and failures, stand as they are.
  *
+ * A dns_sd connection can go defunct without the poll seeing it (a network
+ * change, an app suspension): a host path report, a defunct-connection
+ * error and a query deadline each recycle the connection, asking the
+ * waiting queries again on the fresh one.
+ *
  * One thread owns every dns_sd reference, the DNS-over-TCP listener and its
  * connections. SLiRP's worker hands it UDP queries; replies go to the guest
  * through the frame sink, which must be safe to call from this thread.
@@ -120,6 +125,14 @@ public:
 	void submit(const dns::Endpoints &endpoints,
 		    std::span<const std::uint8_t> message);
 
+	/* The host's network path changed (a report the provider read): the
+	 * resolver drops its dns_sd connection and asks its waiting queries
+	 * again on a fresh one, so a connection the system left defunct by
+	 * the change (a new network, a VPN, an app suspension the report
+	 * follows) cannot fail every later query. Safe to call from any
+	 * thread; the work runs on the resolver's thread. */
+	void network_path_changed() noexcept;
+
 #if UML_SLIRP_TESTING
 	/* kDNSServiceInterfaceIndexLocalOnly keeps a probe off the network. */
 	void set_interface_for_testing(std::uint32_t index) noexcept
@@ -218,6 +231,16 @@ private:
 	void wake() noexcept;
 	void handle(std::optional<dns::Endpoints> datagram, std::uint64_t stream,
 		    std::span<const std::uint8_t> message);
+	/* Starts `pending`'s query on the shared connection; the caller has
+	 * listed it in pending_ and set its deadline. `initial` marks a
+	 * query's first start, the only one the testing error injection
+	 * applies to. Returns the dns_sd error, kDNSServiceErr_NoError
+	 * when the query runs. */
+	std::int32_t start_query(Pending &pending, bool initial);
+	/* Drops the shared connection and asks every waiting query again on
+	 * a fresh one, with a fresh deadline; a query that cannot restart
+	 * is answered SERVFAIL. Resolver thread only. */
+	void refresh_connection(const char *reason) noexcept;
 	void respond(const std::optional<dns::Endpoints> &datagram,
 		     std::uint64_t stream, std::span<const std::uint8_t> reply);
 	void finish(Pending &pending) noexcept;
@@ -247,6 +270,9 @@ private:
 	std::mutex inbox_mutex_;
 	std::deque<Incoming> inbox_;
 	bool accepting_{};
+	/* A connection recycle is owed (a path report, a defunct
+	 * connection): set from any thread, acted on by the resolver's. */
+	std::atomic<bool> refresh_requested_{};
 
 	/* Owned by the resolver thread alone. */
 	DNSServiceRef connection_{};

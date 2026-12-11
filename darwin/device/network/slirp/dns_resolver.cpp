@@ -235,6 +235,12 @@ void HostResolver::wake() noexcept
 		(void)::write(wake_pipe_[1].get(), &value, sizeof(value));
 }
 
+void HostResolver::network_path_changed() noexcept
+{
+	refresh_requested_.store(true, std::memory_order_release);
+	wake();
+}
+
 int HostResolver::bind_listener(const std::string &path) noexcept
 {
 	sockaddr_un address{};
@@ -288,6 +294,7 @@ void HostResolver::run(std::stop_token stop_token) noexcept
 		descriptors.clear();
 		polled.clear();
 		descriptors.push_back({wake_pipe_[0].get(), POLLIN, 0});
+		const DNSServiceRef polled_connection = connection_;
 		const int resolver = connection_ != nullptr ?
 			DNSServiceRefSockFD(connection_) : -1;
 		descriptors.push_back({resolver, POLLIN, 0});
@@ -320,6 +327,11 @@ void HostResolver::run(std::stop_token stop_token) noexcept
 				      buffer.size()) > 0)
 				;
 		}
+		/* Before the waiting queries, so they start on the fresh
+		 * connection too. */
+		if (refresh_requested_.exchange(false,
+						std::memory_order_acq_rel))
+			refresh_connection("host network path changed");
 		std::deque<Incoming> incoming;
 		{
 			std::lock_guard lock{inbox_mutex_};
@@ -333,7 +345,10 @@ void HostResolver::run(std::stop_token stop_token) noexcept
 			}
 		}
 
-		if (resolver >= 0 &&
+		/* The connection the poll watched, which a refresh above may
+		 * have replaced: its readiness says nothing about the new
+		 * one, and reading the new one unready would block. */
+		if (resolver >= 0 && connection_ == polled_connection &&
 		    (descriptors[1].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
 			if (DNSServiceProcessResult(connection_) !=
 			    kDNSServiceErr_NoError)
@@ -390,6 +405,103 @@ void HostResolver::drop_connection() noexcept
 	complete_ready();
 }
 
+std::int32_t HostResolver::start_query(Pending &pending, bool initial)
+{
+	pending.reference = connection_;
+	DNSServiceErrorType error = kDNSServiceErr_NoError;
+#if UML_SLIRP_TESTING
+	if (initial)
+		error = submit_error_for_testing_.exchange(
+			0, std::memory_order_relaxed);
+#else
+	(void)initial;
+#endif
+	if (error == kDNSServiceErr_NoError) {
+		const auto name = dns::presentation_name(pending.query.name);
+		error = DNSServiceQueryRecord(
+			&pending.reference,
+			kDNSServiceFlagsShareConnection |
+				kDNSServiceFlagsReturnIntermediates,
+			interface_index_, name.c_str(), pending.query.type,
+			pending.query.klass, query_reply, &pending);
+	}
+	if (error != kDNSServiceErr_NoError)
+		pending.reference = nullptr;
+	return error;
+}
+
+void HostResolver::refresh_connection(const char *reason) noexcept
+{
+	if (connection_ == nullptr && pending_.empty())
+		return;
+	/* Answers whose batch already ended go out as they are; the rest
+	 * are asked again whole, so a half-arrived RRset is never sent. */
+	complete_ready();
+	/* Deallocating a child reference cancels that query alone; the
+	 * shared connection goes after them. */
+	for (auto &pending : pending_) {
+		if (pending->reference != nullptr &&
+		    pending->reference != connection_)
+			DNSServiceRefDeallocate(pending->reference);
+		pending->reference = nullptr;
+	}
+	if (connection_ != nullptr) {
+		DNSServiceRefDeallocate(connection_);
+		connection_ = nullptr;
+	}
+	if (!ensure_connection()) {
+		for (auto &pending : pending_) {
+			pending->rcode = dns::rcode_servfail;
+			pending->answers.clear();
+			pending->expired = true;
+			if (pending->outcome == DnsOutcome::answered)
+				pending->outcome = DnsOutcome::failed;
+		}
+		complete_ready();
+		std::fprintf(stderr,
+			"Darwin user network: %s; the DNS resolver "
+			"connection could not be remade\n",
+			reason);
+		return;
+	}
+	std::size_t resubmitted = 0;
+	bool defunct = false;
+	for (auto &pending : pending_) {
+		pending->answers.clear();
+		pending->tail = pending->query.name;
+		pending->aliases = 0;
+		pending->rcode = dns::rcode_noerror;
+		pending->done = false;
+		pending->closed = false;
+		pending->negative = false;
+		pending->outcome = DnsOutcome::answered;
+		pending->deadline = Clock::now() + query_deadline();
+		std::int32_t error = kDNSServiceErr_NoMemory;
+		try {
+			error = start_query(*pending, false);
+		} catch (...) {
+		}
+		if (error == kDNSServiceErr_NoError) {
+			++resubmitted;
+			continue;
+		}
+		pending->rcode = dns::rcode_servfail;
+		pending->expired = true;
+		pending->outcome = classify_dns_error(error);
+		if (error == kDNSServiceErr_ServiceNotRunning ||
+		    error == kDNSServiceErr_DefunctConnection)
+			defunct = true;
+	}
+	batch_ended_ = false; /* the new connection's batches are its own */
+	complete_ready();
+	if (defunct)
+		drop_connection();
+	std::fprintf(stderr,
+		"Darwin user network: %s; DNS resolver connection "
+		"refreshed (%zu %s resubmitted)\n",
+		reason, resubmitted, resubmitted == 1 ? "query" : "queries");
+}
+
 void HostResolver::handle(std::optional<dns::Endpoints> datagram,
 			  std::uint64_t stream,
 			  std::span<const std::uint8_t> message)
@@ -436,22 +548,10 @@ void HostResolver::handle(std::optional<dns::Endpoints> datagram,
 	pending->query = std::move(parsed.query);
 	pending->tail = pending->query.name;
 	pending->deadline = Clock::now() + query_deadline();
-	const auto name = dns::presentation_name(pending->query.name);
 	/* Listed before the query starts: once it has, its callback may name
 	 * this entry, so nothing after that point may fail to keep it. */
 	auto &entry = *pending_.emplace_back(std::move(pending));
-	entry.reference = connection_;
-	DNSServiceErrorType error = kDNSServiceErr_NoError;
-#if UML_SLIRP_TESTING
-	error = submit_error_for_testing_.exchange(0, std::memory_order_relaxed);
-#endif
-	if (error == kDNSServiceErr_NoError)
-		error = DNSServiceQueryRecord(
-			&entry.reference,
-			kDNSServiceFlagsShareConnection |
-				kDNSServiceFlagsReturnIntermediates,
-			interface_index_, name.c_str(), entry.query.type,
-			entry.query.klass, query_reply, &entry);
+	const auto error = start_query(entry, true);
 	if (error != kDNSServiceErr_NoError) {
 		entry.reference = nullptr;
 		if (counters_ != nullptr)
@@ -538,6 +638,14 @@ void HostResolver::record(Pending &pending, std::uint32_t flags,
 		return;
 	default:
 		fail(classify_dns_error(error));
+		if (error == kDNSServiceErr_ServiceNotRunning ||
+		    error == kDNSServiceErr_DefunctConnection) {
+			/* The connection is gone; recycle it before the
+			 * next query trusts it. */
+			refresh_requested_.store(true,
+						 std::memory_order_release);
+			wake();
+		}
 		return;
 	}
 	if ((flags & kDNSServiceFlagsAdd) == 0 || fullname == nullptr)
@@ -646,6 +754,13 @@ void HostResolver::expire(Clock::time_point now) noexcept
 		batch_ended_ = false;
 		complete_ready();
 		batch_ended_ = batch_ended;
+		/* A query the system resolver never answered may sit on a
+		 * connection the system left defunct without the poll
+		 * seeing it (an app suspension, a daemon restart): the
+		 * next query starts on a fresh connection instead of
+		 * failing the same way, and the ones still waiting are
+		 * asked again. */
+		refresh_connection("a DNS query deadline passed");
 	}
 	for (auto iterator = streams_.begin(); iterator != streams_.end();) {
 		/* A stream that made no progress for the idle time goes, even

@@ -228,6 +228,11 @@ void SlirpProvider::check_address_reset() noexcept
 	const auto reports = path_state_.reports();
 	if (reports != path_reports_seen_) {
 		path_reports_seen_ = reports;
+		/* The resolver's dns_sd connection may not survive the
+		 * change (a new network, a VPN, an app suspension the
+		 * report follows): it recycles the connection and asks
+		 * its waiting queries again. */
+		resolver_.network_path_changed();
 		/* An outage that began and ended between two looks leaves no
 		 * trace in the state but its count: the connections it
 		 * interrupted resume, so the hold starts over. */
