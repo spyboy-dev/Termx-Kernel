@@ -163,7 +163,7 @@ enum {
  * struct_size covers it; a Linux guest ignores it.
  *
  * android_camera_mode and android_camera_calibration_path (runtime API 37)
- * give an Android guest the host's cameras. The runtime discovers them, which
+ * give a guest the host's cameras: Android through its HAL, a Linux guest as V4L2 capture and metadata nodes when the mode is LIVE (a blocked Linux guest gets no camera device). The runtime discovers them, which
  * needs no permission, composes the camera layout that describes them
  * (darwin/device/camera/README.md) as androidboot.product.vendor.sku, which the
  * release's command-line file cannot set, and makes the camera device after
@@ -173,7 +173,7 @@ enum {
  * fails a boot. The calibration path is a directory, the one the colour data a
  * Bayer still teaches is kept in (per lens, outside the guest's disks), or null
  * to keep it in memory. The runtime reads both only from a request whose
- * struct_size covers them; a Linux guest ignores them.
+ * struct_size covers them.
  *
  * android_serial_number and android_ethernet_mac (runtime API 42) state the
  * installation's identity for a run that must have fixed values, which a test
@@ -1072,8 +1072,7 @@ typedef struct kernarium_runtime_camera_reserve {
  * a session hold. It keeps the discovered source and the answers composed from
  * it: the first call discovers, and `flags` DISCOVER_AGAIN discovers again and
  * composes every answer again (a boot discovers for its own run). Nothing is
- * opened and no permission is asked. A host without a camera, and a runtime
- * without cameras (a Linux guest), answer 0. Returns 0, or a negative value for
+ * opened and no permission is asked. A host without a camera answers 0. Returns 0, or a negative value for
  * a null or short `reserve`; any thread, with or without a guest. */
 typedef int (*kernarium_runtime_plan_camera_reserve_function)(
     uint32_t gpu_budget_mib,

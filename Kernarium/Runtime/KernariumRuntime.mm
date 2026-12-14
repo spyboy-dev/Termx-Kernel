@@ -5,8 +5,8 @@
 #if KERNARIUM_RUNTIME_ANDROID_GUEST
 #include "KernariumAndroidRoot.hpp"
 #include "KernariumAotRelease.hpp"
-#include "KernariumCamera.hpp"
 #endif
+#include "KernariumCamera.hpp"
 #include "KernariumConsoleInput.hpp"
 #include "KernariumConsoleOutput.hpp"
 #include "KernariumGpuHold.hpp"
@@ -43,10 +43,8 @@
 #include "audio/protocol.hpp"
 #include "battery/in_process_service.hpp"
 #include "battery/protocol.hpp"
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
 #include "camera/background_video.hpp"
 #include "camera/in_process_service.hpp"
-#endif
 #include "console/in_process_service.hpp"
 #include "console/protocol.hpp"
 #include "gnss/in_process_service.hpp"
@@ -392,7 +390,6 @@ const std::shared_ptr<uml::audio::MicrophoneSwitch>& microphoneSwitch()
     return instance;
 }
 
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
 /* The application's way to the camera: the one receiver of the camera state
  * and the rotation it states. They live as long as the process, so a device of
  * any boot, and a call that arrives between two boots, reach them. */
@@ -417,7 +414,6 @@ const std::shared_ptr<uml::camera::BackgroundVideo>& cameraBackgroundVideo()
         std::make_shared<uml::camera::BackgroundVideo>());
     return instance;
 }
-#endif
 
 /* The application's way to the host's response to the system's memory
  * pressure: the one receiver of its reports, which lives as long as the
@@ -1454,14 +1450,15 @@ struct GuestRequest final {
     /* The boot request asked for a launch without the ahead-of-time component
      * (android_aot_disabled): the release is not stated to the emulator. */
     bool aotDisabled {};
-    /* What the boot request states about the guest's cameras, and the host GPU
-     * budget in bytes that sets their memory tier. */
-    kernarium::camera::Request camera;
-    std::uint64_t gpuBudgetBytes {};
     /* The installation's serial number and eth0 address, the ones this run
      * resolved; empty values leave the guest with what it has without them. */
     uml::android::InstallationIdentity identity;
 #endif
+    /* What the boot request states about the guest's cameras, and the host GPU
+     * budget in bytes that sets their memory tier. Both guests get cameras:
+     * Android through its HAL, Linux through V4L2 nodes. */
+    kernarium::camera::Request camera;
+    std::uint64_t gpuBudgetBytes {};
     /* Where the run records how the session ended, empty for nowhere. */
     std::string sessionRecordPath;
     /* The JIT cache budget of a run on the JIT engine, in bytes, or zero for
@@ -1501,7 +1498,6 @@ void sayBootloaderConsumed()
 }
 #endif
 
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
 /* The platform camera that serves the cameras: the host's, or the synthetic
  * ones its environment names (a value that names none gives the guest no
  * cameras, never the host's). */
@@ -1525,6 +1521,13 @@ uml::camera::CameraSourceHandle chooseCameraSource()
 kernarium::camera::Presentation presentCameras(const GuestRequest& request)
 {
     const auto tier = uml::camera::cameraTierForBudget(request.gpuBudgetBytes);
+#if !KERNARIUM_RUNTIME_ANDROID_GUEST
+    /* A Linux guest that did not ask for live cameras gets no camera
+     * device and no host discovery: its device list is unchanged. */
+    if (request.camera.mode != uml::camera::CameraMode::live)
+        return kernarium::camera::present(
+            nullptr, tier, request.camera.calibrationDirectory);
+#endif
     try {
         return kernarium::camera::present(
             chooseCameraSource(), tier, request.camera.calibrationDirectory);
@@ -1581,7 +1584,6 @@ kernarium::camera::ReservePlan planCameraReserve(
         return kernarium::camera::ceilingReserve(tier);
     }
 }
-#endif
 
 /*
  * A launch's guest: what kernarium::restart::run drives.
@@ -1613,14 +1615,12 @@ public:
     /* The handle every boot runs on; it outlives the guest's last boot. */
     void attach(uml_emulator* emulator) noexcept { emulator_ = emulator; }
 
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
     /* The run's cameras, discovered before the first boot (the GPU's pool
      * follows them); each boot composes the layout again. */
     void adoptCameras(kernarium::camera::Presentation cameras)
     {
         cameras_ = std::move(cameras);
     }
-#endif
 
     bool startBoot(unsigned restarts) override
     {
@@ -1722,11 +1722,9 @@ public:
     void stopBoot() noexcept override
     {
         boot_.reset();
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
         /* No camera is open any more; the device is gone, so nothing
          * reports after this. */
         cameraStateReceiver().ended();
-#endif
     }
 
     void resetLink() noexcept override { network_.resetLink(); }
@@ -1803,11 +1801,11 @@ private:
 #endif
         /* The vsock device, after every device that existed before it. */
         std::optional<uml::vsock::InProcessService> vsock;
+        /* The cameras, when the host has any. */
+        std::unique_ptr<uml::gpu::InProcessVhostUserService> camera;
 #if KERNARIUM_RUNTIME_ANDROID_GUEST
         /* The GNSS receiver. */
         std::optional<uml::gnss::InProcessService> gnss;
-        /* The cameras, when the host has any. */
-        std::unique_ptr<uml::gpu::InProcessVhostUserService> camera;
         /* The hardware keyboard, mouse and pointer, the last Virtio devices
          * of the boot. */
         std::unique_ptr<uml::input::virtio::InProcessInputService>
@@ -1943,8 +1941,10 @@ private:
         arguments.emplace_back(uml::gpu::virtioDeviceArgument(
             boot->gnss->service->takeConnectionName(),
             uml::gnss::protocol::deviceId));
-        /* The cameras, after the GNSS receiver. A session that is blocked
-         * lists the same cameras and delivers black frames, and its side keys
+#endif
+        /* The cameras: after the GNSS receiver on Android, after vsock on
+         * Linux, where the guest finds them as V4L2 capture and metadata
+         * nodes. A session that is blocked lists the same cameras and delivers black frames, and its side keys
          * report Android's camera lens cover; a host with no camera gets no
          * device and no cover. */
         kernarium::camera::recompose(cameras_);
@@ -1991,6 +1991,7 @@ private:
                 boot->camera->takeConnectionName(),
                 uml::camera::cameraDeviceId));
         }
+#if KERNARIUM_RUNTIME_ANDROID_GUEST
         if (uml::camera::lensCoverAdvertised(
                 request_.camera.mode, cameras_.layout))
             boot->keyboard->setSwitch(
@@ -2132,9 +2133,9 @@ private:
     }
 
     uml::android::BootSelection androidBoot_ {};
+#endif
     /* The run's cameras, discovered before the first boot (`adoptCameras`). */
     kernarium::camera::Presentation cameras_;
-#endif
 
     const GuestRequest request_;
     uml::gpu::InProcessGpuService& gpu_;
@@ -2398,6 +2399,20 @@ int runtimeRun(
             boot->use_jit != 0)
             request.jitCacheBudget =
                 readyJitCacheBudget(guestMemoryMiB, guestProcessorCount);
+        /* The camera is read the same way, and never fails a boot: what is not
+         * a mode or a path is dropped, with a line. */
+        request.camera = kernarium::camera::readRequest(*boot);
+        if (request.camera.unknownMode)
+            std::fprintf(
+                stderr,
+                "Kernarium: ignoring unknown camera mode %u; the cameras are "
+                "blocked\n",
+                boot->android_camera_mode);
+        if (request.camera.invalidCalibrationPath)
+            std::fputs(
+                "Kernarium: ignoring an invalid camera calibration path; "
+                "colour data stays in memory\n",
+                stderr);
 #if KERNARIUM_RUNTIME_ANDROID_GUEST
         /* A bit the runtime has no row for is dropped, because a feature
          * never fails a boot: the guest finds the others and not that one. */
@@ -2444,20 +2459,6 @@ int runtimeRun(
                 stderr);
             return -UML_EMULATOR_INVALID_ARGUMENT;
         }
-        /* The camera is read the same way, and never fails a boot: what is not
-         * a mode or a path is dropped, with a line. */
-        request.camera = kernarium::camera::readRequest(*boot);
-        if (request.camera.unknownMode)
-            std::fprintf(
-                stderr,
-                "Kernarium: ignoring unknown camera mode %u; the cameras are "
-                "blocked\n",
-                boot->android_camera_mode);
-        if (request.camera.invalidCalibrationPath)
-            std::fputs(
-                "Kernarium: ignoring an invalid camera calibration path; "
-                "colour data stays in memory\n",
-                stderr);
         if (boot->android_data_disk_path == nullptr ||
             boot->android_release_path == nullptr) {
             std::fputs("Kernarium: incomplete Android bundle\n", stderr);
@@ -2601,7 +2602,6 @@ int runtimeRun(
             /* The pool the GPU service gets is the budget less the host-side
              * memory of a live camera session, which the same limit holds. */
             std::uint64_t cameraReserve = 0;
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
             /* The cameras' memory tier follows the launch's fixed GPU budget.
              * The cameras are discovered here, before the pool is set, because
              * only a live session whose layout has cameras holds host memory,
@@ -2613,7 +2613,6 @@ int runtimeRun(
                                 request.camera.mode, cameras.layout,
                                 cameras.reserved, cameras.tier) *
                 mebibyte;
-#endif
             /* A pool of zero is no limit to the renderer: a reserve that
              * leaves none is a launch that cannot be given a pool. */
             if (uml::platform::gpu_pool_exhausted(
@@ -2705,9 +2704,7 @@ int runtimeRun(
                 gpuService,
                 sharedMemoryRegions,
                 network};
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
             guest.adoptCameras(std::move(cameras));
-#endif
             const uml_emulator_config config {
                 .abi_version = UML_EMULATOR_ABI_VERSION,
                 .struct_size = sizeof(uml_emulator_config),
@@ -3007,7 +3004,6 @@ int runtimeSetNetworkNotice(int notice)
 
 int runtimeSetGpuHold(int held)
 {
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
     /* A camera video that runs as the application leaves the foreground ends
      * first, and the guest has stopped it before the hold lands: a guest that
      * has not acted on the lost video when its GPU requests stop stalls its
@@ -3018,9 +3014,6 @@ int runtimeSetGpuHold(int held)
             std::fprintf(stderr, "Kernarium: %s; the GPU is held as it is\n",
                          line.c_str());
         });
-#else
-    return gpuGate.set(held, nullptr, [](const std::string&) {});
-#endif
 }
 
 int runtimeGuestDisplayActive()
@@ -3282,13 +3275,7 @@ void runtimeSetCameraStateCallback(
     kernarium_runtime_camera_state_callback callback,
     void* context)
 {
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
     cameraStateReceiver().set(callback, context);
-#else
-    /* A Linux guest has no cameras and never calls back. */
-    (void)callback;
-    (void)context;
-#endif
 }
 
 int runtimePlanCameraReserve(
@@ -3304,7 +3291,6 @@ int runtimePlanCameraReserve(
     reserve->struct_size = size;
     reserve->flags = flags;
     reserve->basis = KERNARIUM_RUNTIME_CAMERA_RESERVE_EXACT;
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
     bool invalid = false;
     const auto directory =
         kernarium::camera::readCalibrationPath(calibrationPath, invalid);
@@ -3316,12 +3302,6 @@ int runtimePlanCameraReserve(
     reserve->reserve_mib = plan.reserveMiB;
     reserve->basis = plan.exact ? KERNARIUM_RUNTIME_CAMERA_RESERVE_EXACT
                                 : KERNARIUM_RUNTIME_CAMERA_RESERVE_CEILING;
-#else
-    /* A Linux guest has no cameras and holds nothing. */
-    (void)gpuBudgetMiB;
-    (void)calibrationPath;
-    (void)flags;
-#endif
     return 0;
 }
 
@@ -3346,11 +3326,7 @@ void runtimeSetMemoryPressureCallback(
 
 int runtimeSetCameraRotation(uint32_t degrees)
 {
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
     return cameraRotation().set(degrees) ? 0 : -EINVAL;
-#else
-    return degrees < 360 && degrees % 90 == 0 ? 0 : -EINVAL;
-#endif
 }
 
 int runtimeReportLocation(const kernarium_runtime_location_fix* fix)
