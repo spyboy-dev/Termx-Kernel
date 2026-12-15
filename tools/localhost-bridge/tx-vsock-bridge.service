@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 [Unit]
 Description=Localhost bridge (vsock to guest loopback)
-Documentation=https://github.com/spyboi-dev/Termx-Kernel
+Documentation=https://github.com/spyboy-dev/Termx-Kernel
 
 [Service]
 Type=simple
